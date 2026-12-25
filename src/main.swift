@@ -174,7 +174,7 @@ let defaultConfigJSON = """
   "holdUnknownCards": true,
   "switchBackground": true,
   "idleSeconds": 0,
-  "trustedCardSignatures": ["运行命令", "网络访问", "Run command", "Network access"],
+  "trustedCardSignatures": ["运行命令", "网络访问", "继续", "Run command", "Network access", "Continue"],
   "_comment": "mode=allow_all 放行所有权限卡；mode=rules 只放行 allow 命中且未被 deny 命中的卡。bundleIds 为监听的 app。holdUnknownCards=true 时，首次出现的卡片种类只记录不点击，等你手点一次后自动记住。switchBackground=true 时自动切到后台「需要注意」的对话审批后切回。改完即时生效。",
   "allow": [],
   "deny": []
@@ -256,23 +256,24 @@ enum ButtonKind { case allow, alwaysAllow, deny }
 
 func buttonKind(id: String, desc: String, title: String) -> ButtonKind? {
     let lid = id.lowercased()
-    let ldesc = desc.lowercased()
-    if lid.contains("always") || desc.contains("始终") || ldesc.contains("always allow") {
+    let text = desc.isEmpty ? title : (title.isEmpty ? desc : "\(desc) \(title)")
+    let ltext = text.lowercased()
+    if lid.contains("always") || text.contains("始终") || ltext.contains("always allow") {
         return .alwaysAllow
     }
-    if lid.hasSuffix("_allow") || lid.hasSuffix("_允许") || lid.contains("allow_button") {
+    if lid.hasSuffix("_allow") || lid.hasSuffix("_允许") || lid.hasSuffix("_继续") || lid.hasSuffix("_continue") || lid.contains("allow_button") {
         return .allow
     }
-    if lid.hasSuffix("_deny") || lid.hasSuffix("_拒绝") || lid.hasSuffix("_denybutton") {
+    if lid.hasSuffix("_deny") || lid.hasSuffix("_拒绝") || lid.hasSuffix("_取消") || lid.hasSuffix("_cancel") || lid.hasSuffix("_denybutton") {
         return .deny
     }
-    // Fall back to localized description text
-    let allowWords = ["允许", "批准"]
-    let denyWords = ["拒绝", "不允许"]
-    for w in denyWords where desc.contains(w) { return .deny }
-    for w in allowWords where desc.contains(w) { return .allow }
-    if ldesc.contains("approve") || ldesc.contains("allow") { return .allow }
-    if ldesc.contains("deny") || ldesc.contains("reject") { return .deny }
+    // Fall back to localized description / title text
+    let denyWords = ["拒绝", "不允许", "取消", "停止"]
+    let allowWords = ["允许", "批准", "继续"]
+    for w in denyWords where text.contains(w) { return .deny }
+    for w in allowWords where text.contains(w) { return .allow }
+    if ltext.contains("deny") || ltext.contains("reject") || ltext.contains("cancel") || ltext.contains("stop") { return .deny }
+    if ltext.contains("approve") || ltext.contains("allow") || ltext.contains("continue") { return .allow }
     return nil
 }
 
@@ -350,8 +351,24 @@ func findCards(in window: AXUIElement, pid: pid_t) -> [DetectedCard] {
             let desc = strAttr(c, kAXDescriptionAttribute)
             if !desc.isEmpty && isCardHeadline(desc) { container = c; break }
         }
+        // Fallback for cards whose container AXDescription isn't a known
+        // headline (e.g. "继续" / folder-connect prompts): pick the lowest
+        // ancestor within 4 hops that encloses both a paired deny/cancel button
+        // and non-button card text. The size check below rejects whole chat rows.
+        if container == nil {
+            cur = allowEl
+            for _ in 0..<4 {
+                guard let c = parentElement(cur ?? allowEl) else { break }
+                cur = c
+                if denyNodes.contains(where: { isDescendant($0, of: c) }) {
+                    var probe: [String] = []
+                    collectText(c, into: &probe)
+                    if !probe.isEmpty { container = c; break }
+                }
+            }
+        }
         guard let cont = container else {
-            log("跳过卡片：未找到以已知标题为描述的容器（结构未知）")
+            log("跳过卡片：未找到以已知标题为描述或含配对按钮的容器（结构未知）")
             continue
         }
 
@@ -425,8 +442,9 @@ func isDescendant(_ node: AXUIElement, of ancestor: AXUIElement) -> Bool {
 func isCardHeadline(_ line: String) -> Bool {
     let known = [
         "运行命令", "网络访问", "应用控制", "文件访问", "请求权限", "权限",
+        "继续", "确认", "连接文件夹",
         "Run command", "Network access", "App control", "File access",
-        "Permission", "Allow access",
+        "Permission", "Allow access", "Continue", "Confirm", "Connect folder",
     ]
     for k in known where line.hasPrefix(k) { return true }
     return false
@@ -445,10 +463,12 @@ func inferCardType(_ text: String) -> String {
     if headline.contains("运行命令") || headline.contains("run command") { return "run_command" }
     if headline.contains("网络访问") || headline.contains("network access") { return "network_access" }
     if headline.contains("应用控制") || headline.contains("app control") { return "app_control" }
-    if headline.contains("文件访问") || headline.contains("file access") { return "file_access" }
+    if headline.contains("文件访问") || headline.contains("file access") || headline.contains("文件夹") || headline.contains("folder") { return "file_access" }
+    if headline.contains("继续") || headline.contains("continue") { return "continue" }
     // Fall back to whole-text detection only when no headline matched.
     if text.contains("运行命令") || t.contains("run command") { return "run_command" }
     if text.contains("网络访问") || t.contains("network access") { return "network_access" }
+    if text.contains("继续") || t.contains("continue") { return "continue" }
     return "unknown"
 }
 
@@ -476,10 +496,10 @@ func looksLikePermissionCard(_ text: String) -> Bool {
     let t = text.lowercased()
     let markers = [
         "运行命令", "网络访问", "请求权限", "权限", "敏感",
-        "请审核", "允许", "审查",
+        "请审核", "允许", "审查", "继续", "确认", "文件夹", "连接",
     ]
     for m in markers where text.contains(m) { return true }
-    let enMarkers = ["run command", "network access", "permission", "approve", "sensitive", "review"]
+    let enMarkers = ["run command", "network access", "permission", "approve", "sensitive", "review", "continue", "confirm", "folder"]
     for m in enMarkers where t.contains(m) { return true }
     return false
 }
@@ -1178,6 +1198,14 @@ func runSelfTest() -> Int32 {
           buttonKind(id: "allow_button", desc: "Allow", title: "") == .allow)
     check("始终允许 → alwaysAllow",
           buttonKind(id: "tab_stop_始终允许", desc: "始终允许，键盘快捷键为 Shift Command Return", title: "") == .alwaysAllow)
+    check("继续按钮（desc）→ allow",
+          buttonKind(id: "tab_stop_继续", desc: "继续", title: "") == .allow)
+    check("继续按钮（title）→ allow",
+          buttonKind(id: "", desc: "", title: "继续") == .allow)
+    check("英文 Continue → allow",
+          buttonKind(id: "", desc: "Continue", title: "") == .allow)
+    check("取消按钮 → deny",
+          buttonKind(id: "tab_stop_取消", desc: "取消", title: "") == .deny)
     check("无关按钮 → nil",
           buttonKind(id: "send", desc: "发送", title: "") == nil)
 
