@@ -172,17 +172,17 @@ let defaultConfigJSON = """
   "preferAlwaysAllow": false,
   "bundleIds": ["com.google.GeminiMacOS"],
   "holdUnknownCards": true,
-  "switchBackground": false,
+  "switchBackground": true,
   "idleSeconds": 0,
   "trustedCardSignatures": ["运行命令", "网络访问", "Run command", "Network access"],
-  "_comment": "mode=allow_all 放行所有权限卡；mode=rules 只放行 allow 命中且未被 deny 命中的卡。bundleIds 为监听的 app。holdUnknownCards=true 时，首次出现的卡片种类只记录不点击，等你手点一次后自动记住。改完即时生效。",
+  "_comment": "mode=allow_all 放行所有权限卡；mode=rules 只放行 allow 命中且未被 deny 命中的卡。bundleIds 为监听的 app。holdUnknownCards=true 时，首次出现的卡片种类只记录不点击，等你手点一次后自动记住。switchBackground=true 时自动切到后台「需要注意」的对话审批后切回。改完即时生效。",
   "allow": [],
   "deny": []
 }
 """
 
 var currentConfig: Config = Config(mode: "allow_all", preferAlwaysAllow: false, bundleIds: nil,
-                                   switchBackground: false, idleSeconds: nil,
+                                   switchBackground: true, idleSeconds: nil,
                                    holdUnknownCards: true, trustedCardSignatures: nil,
                                    allow: [], deny: [])
 var configModTime: Date?
@@ -784,30 +784,67 @@ let switchMinGap: TimeInterval = 3
 let switchBurstWindow: TimeInterval = 120
 let switchBurstMax = 6
 
-/// Approve a pending card in a background conversation:
-/// click its sidebar row, wait for the card to render, press allow, switch back.
+/// Conversations switched to recently that had no auto-approvable card
+/// (e.g. ask_question, denied by rule, or held unknown card). Cooled down
+/// briefly so other pending conversations are not starved.
+var bgSkipUntil: [String: Date] = [:]
+let bgEmptyCooldown: TimeInterval = 30
+
+/// Last switch attempt per conversation, used for round-robin fairness.
+var bgLastAttempted: [String: Date] = [:]
+
+func isRowSelected(_ el: AXUIElement) -> Bool {
+    if (attr(el, kAXSelectedAttribute) as? NSNumber)?.boolValue == true { return true }
+    if let p = parentElement(el),
+       (attr(p, kAXSelectedAttribute) as? NSNumber)?.boolValue == true { return true }
+    return false
+}
+
+func currentForegroundConversation(in window: AXUIElement, conversations: [SidebarConversation]) -> SidebarConversation? {
+    if let selected = conversations.first(where: { isRowSelected($0.element) }) {
+        return selected
+    }
+    let frontTitle = strAttr(window, kAXTitleAttribute)
+    return conversations.first {
+        let t = conversationTitle($0.description)
+        return !t.isEmpty && frontTitle.contains(t)
+    }
+}
+
+/// Pick the next eligible background conversation in round-robin order,
+/// skipping the active foreground conversation, cooled-down conversations,
+/// and burst-throttled conversations so one stuck row never blocks others.
+func selectNextBackgroundConversation(
+    candidates: [String],
+    currentId: String?,
+    now: Date,
+    skipUntil: [String: Date],
+    lastAttempted: [String: Date],
+    history: [String: [Date]]
+) -> String? {
+    let eligible = candidates.filter { id in
+        if id == currentId { return false }
+        if let until = skipUntil[id], now < until { return false }
+        let recentCount = (history[id] ?? []).filter { now.timeIntervalSince($0) < switchBurstWindow }.count
+        return recentCount < switchBurstMax
+    }
+    return eligible.min { (lastAttempted[$0] ?? .distantPast) < (lastAttempted[$1] ?? .distantPast) }
+}
+
+/// Approve pending cards in a background conversation:
+/// click its sidebar row, wait for cards to render, press allow, switch back.
 ///
 /// Only runs when the user has been idle long enough, so it never steals focus
 /// while they are working.
 func approveBackgroundConversation(
     _ conv: SidebarConversation,
+    previousConversation: String?,
     in window: AXUIElement,
     pid: pid_t,
     opts: Options
 ) -> Bool {
     let now = Date()
     if now.timeIntervalSince(lastSwitchAt) < switchMinGap { return false }
-
-    // Burst limit over a sliding window, so a busy conversation keeps working
-    // while a runaway loop still gets throttled.
-    let recent = (switchHistory[conv.identifier] ?? []).filter {
-        now.timeIntervalSince($0) < switchBurstWindow
-    }
-    switchHistory[conv.identifier] = recent
-    if recent.count >= switchBurstMax {
-        log("该会话 \(Int(switchBurstWindow))s 内已切换 \(recent.count) 次，暂时节流")
-        return false
-    }
 
     let idle = userIdleSeconds()
     // idleSeconds == 0 disables the idle gate entirely: switch regardless of
@@ -817,14 +854,7 @@ func approveBackgroundConversation(
         return false
     }
 
-    // Remember which conversation is in front right now. Read it fresh every
-    // time: a previously cached id may belong to a conversation the user has
-    // since left, and switching "back" to it would move them somewhere they
-    // never were.
     let frontTitle = strAttr(window, kAXTitleAttribute)
-    let frontConv = sidebarConversations(in: window)
-        .first { frontTitle.contains(conversationTitle($0.description)) }
-    let previousConversation = frontConv?.identifier
     if previousConversation == nil {
         log("未能识别当前前台会话，切回将跳过")
     }
@@ -833,7 +863,9 @@ func approveBackgroundConversation(
     let fromNote = previousConversation == nil ? "front=?" : "front=\(frontTitle)"
     alwaysLog("后台会话需要注意：切换过去处理 | [\(conv.description.prefix(30))] \(idleNote) \(fromNote)")
     lastSwitchAt = now
-    switchHistory[conv.identifier, default: []].append(now)
+    bgLastAttempted[conv.identifier] = now
+    let recent = (switchHistory[conv.identifier] ?? []).filter { now.timeIntervalSince($0) < switchBurstWindow }
+    switchHistory[conv.identifier] = recent + [now]
 
     // NOTE: AXPress on a sidebar conversation row can report a non-success code
     // while still switching the conversation, so the return value is not a
@@ -854,40 +886,61 @@ func approveBackgroundConversation(
         log("窗口标题未变化，继续尝试读取卡片")
     }
 
-    // Wait for that conversation's transcript and card to render.
-    var approved = false
+    // Wait for that conversation's transcript and cards to render.
+    var approvedCount = 0
     for _ in 0..<25 {
         usleep(120_000)
         let cards = findCards(in: window, pid: pid)
-        guard let card = cards.first, rulesAllow(card: card), !isUnknownCard(card) else { continue }
-        if opts.dryRun {
-            alwaysLog("DRY-RUN 后台会话将点击允许 | \(card.text.prefix(80))")
-            approved = true
-            break
-        }
-        if press(card.allowButton) == .success {
-            pressedCards[cardIdentity(card)] = PressRecord(pressedAt: Date())
-            signaturePresses[cardSignature(card.text), default: []].append(Date())
-            stats.approved += 1
-            alwaysLog("已自动点击允许（后台会话） | \(card.text.prefix(80))")
-            approved = true
+        guard !cards.isEmpty else { continue }
+        let actNow = Date()
+        for card in cards {
+            if !rulesAllow(card: card) { stats.deniedByRule += 1; continue }
+            let identity = cardIdentity(card)
+            let sig = cardSignature(card.text)
+            if pressedCards[identity] != nil || stuckCards.contains(sig) { continue }
+            if (currentConfig.holdUnknownCards ?? true) && isUnknownCard(card) {
+                heldSignatures[sig] = actNow
+                if !heldLoggedSigs.contains(sig) {
+                    heldLoggedSigs.insert(sig)
+                    holdUnknownCards(card: card, signature: sig)
+                    stats.heldUnknown += 1
+                }
+                continue
+            }
+            let preferAlways = currentConfig.preferAlwaysAllow ?? false
+            let targetBtn = preferAlways ? (card.alwaysButton ?? card.allowButton) : card.allowButton
+            let label = preferAlways && card.alwaysButton != nil ? "始终允许" : "允许"
+            if opts.dryRun {
+                alwaysLog("DRY-RUN 后台会话将点击\(label) | \(card.text.prefix(80))")
+                approvedCount += 1
+                continue
+            }
+            if press(targetBtn) == .success {
+                pressedCards[identity] = PressRecord(pressedAt: Date())
+                signaturePresses[sig, default: []].append(Date())
+                stats.approved += 1
+                alwaysLog("已自动点击\(label)（后台会话） | \(card.text.prefix(80))")
+                approvedCount += 1
+            }
         }
         break
     }
 
-    if !approved {
-        alwaysLog("切过去后未找到可批准卡片，可能是状态已变")
+    if approvedCount == 0 {
+        bgSkipUntil[conv.identifier] = Date().addingTimeInterval(bgEmptyCooldown)
+        alwaysLog("切过去后未找到可批准卡片，冷却 \(Int(bgEmptyCooldown))s 后再试")
     }
 
     // Switch back to where the user was before we took over.
     if let back = previousConversation,
        let row = sidebarConversations(in: window).first(where: { $0.identifier == back }) {
         _ = AXUIElementPerformAction(row.element, kAXPressAction as CFString)
-        // The press result is unreliable; confirm via the window title.
+        // The press result is unreliable; confirm via the window title or selection.
         var restored = false
         for _ in 0..<20 {
             usleep(100_000)
-            if strAttr(window, kAXTitleAttribute).contains(conversationTitle(row.description)) {
+            let t = conversationTitle(row.description)
+            if isRowSelected(row.element) || (!t.isEmpty && strAttr(window, kAXTitleAttribute).contains(t)) {
                 restored = true
                 break
             }
@@ -900,7 +953,7 @@ func approveBackgroundConversation(
     } else {
         log("没有可切回的原会话记录")
     }
-    return approved
+    return approvedCount > 0
 }
 
 @discardableResult
@@ -939,22 +992,41 @@ func scanAndAct(opts: Options) -> [DetectedCard] {
     reconcileHeldCards(visible: all)
     prunePressRecords(now: Date(), visible: all)
 
-    // No card in the foreground: a background conversation may still be blocked.
-    // Its sidebar row carries the "needs attention" badge even though its card is
-    // not rendered, so that badge is the only way to notice it.
-    if all.isEmpty && effectiveSwitch && !opts.list {
+    // No actionable card in the foreground: a background conversation may still
+    // be blocked (even if the foreground has a held/denied card left for the user).
+    let hasActionableForeground = all.contains { card in
+        rulesAllow(card: card)
+            && !((currentConfig.holdUnknownCards ?? true) && isUnknownCard(card))
+            && pressedCards[cardIdentity(card)] == nil
+            && !stuckCards.contains(cardSignature(card.text))
+    }
+    if !hasActionableForeground && effectiveSwitch && !opts.list {
+        let now = Date()
         for app in runningGeminiApps() {
             let ael = AXUIElementCreateApplication(app.processIdentifier)
             guard let winsV = attr(ael, kAXWindowsAttribute), CFGetTypeID(winsV) == CFArrayGetTypeID() else { continue }
             let wins = winsV as! CFArray
             for i in 0..<CFArrayGetCount(wins) {
                 let win = unsafeBitCast(CFArrayGetValueAtIndex(wins, i), to: AXUIElement.self)
-                let pending = sidebarConversations(in: win).filter { $0.needsAttention }
-                guard let conv = pending.first else { continue }
+                let convs = sidebarConversations(in: win)
+                let pending = convs.filter { $0.needsAttention }
+                // Clear cooldown once a conversation leaves needs-attention.
+                let pendingIds = Set(pending.map { $0.identifier })
+                bgSkipUntil = bgSkipUntil.filter { pendingIds.contains($0.key) }
+                guard !pending.isEmpty else { continue }
+                let frontConv = currentForegroundConversation(in: win, conversations: convs)
+                guard let nextId = selectNextBackgroundConversation(
+                    candidates: pending.map { $0.identifier },
+                    currentId: frontConv?.identifier,
+                    now: now,
+                    skipUntil: bgSkipUntil,
+                    lastAttempted: bgLastAttempted,
+                    history: switchHistory
+                ), let conv = pending.first(where: { $0.identifier == nextId }) else { continue }
                 log("检测到 \(pending.count) 个后台会话处于需要注意状态（切换来源=\(switchMode)）")
                 var switchOpts = opts
                 switchOpts.idleSeconds = effectiveIdle
-                _ = approveBackgroundConversation(conv, in: win, pid: app.processIdentifier, opts: switchOpts)
+                _ = approveBackgroundConversation(conv, previousConversation: frontConv?.identifier, in: win, pid: app.processIdentifier, opts: switchOpts)
             }
         }
     }
@@ -989,11 +1061,13 @@ func scanAndAct(opts: Options) -> [DetectedCard] {
             continue
         }
 
+        let preferAlways = currentConfig.preferAlwaysAllow ?? false
+        let targetBtn = preferAlways ? (card.alwaysButton ?? card.allowButton) : card.allowButton
         // Don't blindly trust a stale button reference
-        let enabled = (attr(card.allowButton, kAXEnabledAttribute) as? NSNumber)?.boolValue ?? true
+        let enabled = (attr(targetBtn, kAXEnabledAttribute) as? NSNumber)?.boolValue ?? true
         guard enabled else { log("允许按钮当前不可用，跳过"); continue }
 
-        let label = card.alwaysButton != nil && (currentConfig.preferAlwaysAllow ?? false) ? "始终允许" : "允许"
+        let label = preferAlways && card.alwaysButton != nil ? "始终允许" : "允许"
         if opts.list {
             let knownMark = isUnknownCard(card) ? "NEW" : "known"
             print("CARD type=\(card.cardType) [\(knownMark)] sig=\"\(signature)\" pid=\(card.pid) action=\(label) text=\(card.text.prefix(120).replacingOccurrences(of: "\n", with: " | "))")
@@ -1022,7 +1096,7 @@ func scanAndAct(opts: Options) -> [DetectedCard] {
             continue
         }
 
-        let err = press(card.allowButton)
+        let err = press(targetBtn)
         if err == .success {
             stats.approved += 1
             pressedCards[identity] = PressRecord(pressedAt: now)
@@ -1167,6 +1241,19 @@ func runSelfTest() -> Int32 {
     check("英文 Needs attention", isNeedsAttention("\"Task\", Needs attention"))
     check("进行中不算需要注意", !isNeedsAttention("“任务”，进行中"))
     check("普通标题不算", !isNeedsAttention("Skill 安装配置"))
+
+    print("[多会话后台调度 — 跳过阻塞行与轮询公平]")
+    let tNow = Date()
+    check("跳过当前前台会话",
+          selectNextBackgroundConversation(candidates: ["a", "b"], currentId: "a", now: tNow, skipUntil: [:], lastAttempted: [:], history: [:]) == "b")
+    check("首个冷却时顺延下一个",
+          selectNextBackgroundConversation(candidates: ["a", "b"], currentId: nil, now: tNow, skipUntil: ["a": tNow.addingTimeInterval(20)], lastAttempted: [:], history: [:]) == "b")
+    check("首个限流时顺延下一个",
+          selectNextBackgroundConversation(candidates: ["a", "b"], currentId: nil, now: tNow, skipUntil: [:], lastAttempted: [:], history: ["a": Array(repeating: tNow, count: switchBurstMax)]) == "b")
+    check("多会话按最久未尝试轮询",
+          selectNextBackgroundConversation(candidates: ["a", "b", "c"], currentId: nil, now: tNow, skipUntil: [:], lastAttempted: ["a": tNow.addingTimeInterval(-5), "b": tNow.addingTimeInterval(-20)], history: [:]) == "c")
+    check("所有会话都已有尝试记录时选最旧的",
+          selectNextBackgroundConversation(candidates: ["a", "b"], currentId: nil, now: tNow, skipUntil: [:], lastAttempted: ["a": tNow.addingTimeInterval(-5), "b": tNow.addingTimeInterval(-20)], history: [:]) == "b")
 
     print("[cardSignature — 同种类不同命令必须同签名]")
     let sigA = cardSignature("运行命令\n命令\nssh npu6 'ls'")
